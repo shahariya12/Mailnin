@@ -1,201 +1,238 @@
 #!/usr/bin/env python3
-"""
-======================================================================
-  🥷 TempMail Ninja — 10 Minute Mail (Terminal App) · v3
-======================================================================
-  INTERACTIVE (humans):
-      python3 tempmail.py            → menu in your selected language
-
-  CLI (AI agents / scripts):
-      python3 tempmail.py --new                 # stdout = address only
-      python3 tempmail.py --new myname          # custom username
-      python3 tempmail.py --status              # address + time left
-      python3 tempmail.py --inbox [--json]
-      python3 tempmail.py --otp [--timeout 120] # stdout = OTP code only
-      python3 tempmail.py --watch [--json]
-      python3 tempmail.py --delete
-
-  LANGUAGE: chosen once during `bash setup.sh` (English / Hinglish),
-  stored in ~/.tempmail-ninja/lang — not changeable from the app.
-  To switch:  rm ~/.tempmail-ninja/lang && bash setup.sh
-
-  • Pure Python standard library — zero dependencies, no pip install.
-  • Backend: mail.tm public API (auto-failover: mail.gw)
-  • Exit codes: 0 = ok, 1 = timeout/error, 2 = bad usage
-======================================================================
-"""
-
 import argparse
 import json
 import os
 import random
 import re
-import shutil
 import string
 import subprocess
 import sys
-import threading
 import time
-import unicodedata
 import urllib.error
 import urllib.request
 
-# ------------------------------- config -------------------------------
-PROVIDERS   = ["https://api.mail.tm", "https://api.mail.gw"]
-LIFE_SEC    = 10 * 60                    # 10-minute mail
-POLL_SEC    = 4                          # inbox poll gap
+PROVIDERS = ["https://api.mail.tm", "https://api.mail.gw"]
+LIFE_SEC = 10 * 60
+POLL_SEC = 4
 DEFAULT_SESSION = os.path.join(os.path.expanduser("~"), ".tempmail_ninja_session.json")
-LANG_FILE   = os.path.join(os.path.expanduser("~"), ".tempmail-ninja", "lang")
 WORDLIST = ["shadow", "stealth", "silent", "night", "swift", "ghost", "blade",
             "frost", "storm", "dark", "neon", "crimson", "iron", "lunar", "alpha"]
+OTP_RE = re.compile(r"\b(\d{4,8})\b")
+TAG_RE = re.compile(r"<[^>]+>")
 
-IS_TTY = sys.stdin.isatty() and sys.stdout.isatty()
-NO_COLOR = (not IS_TTY) or os.environ.get("NO_COLOR")
 
-if os.name == "nt" and not NO_COLOR:
-    os.system("")                        # enable ANSI on Windows 10+
+class ApiError(Exception):
+    pass
 
-# ======================================================================
-#  🌐 LANGUAGE LAYER — selected at setup time, stored in ~/.tempmail-ninja/lang
-# ======================================================================
-STRINGS = {
-    # ------------------------------------------------------------------ EN
-    "en": {
-        # boot
-        "boot_generating": "  ⏳ Generating your ninja address…\n",
-        "boot_retry":      "  retry {n}/3… ({err})",
-        "boot_fail":       "  ❌ Cannot reach the mail service. Check your internet connection.",
-        "boot_ready":      "  ✅ Address ready: {addr}",
-        "boot_live":       "  📡 Live receiver + ticking timer ON.",
-        # dashboard
-        "generating":      "(generating…)",
-        "time_left":       "{t} left",
-        "inbox_line":      "{n} mail(s) ({unread} unread)",
-        "last_otp":        "Last OTP",
-        "notice_default":  "receiver live — new OTPs show up here instantly",
-        # menu — order matters! (1-9)
-        "menu_1": "📋 Show / Copy email address",
-        "menu_2": "🔄 Generate NEW address (random)",
-        "menu_3": "✏️  Custom username address",
-        "menu_4": "📥 Check inbox — read messages",
-        "menu_5": "📡 LIVE OTP watch mode (Ctrl+C to exit)",
-        "menu_6": "⏱️  Extend time +10 minutes",
-        "menu_7": "🗑️  Delete account & reset",
-        "menu_8": "🌐 Language — switch to Hinglish",
-        "menu_9": "❌ Exit",
-        "prompt": "  👉 Choose an option (1-9): ",
-        "invalid_choice": "  Please choose 1-9.",
-        "lang_switched": "✅ Language switched to English",
-        # actions
-        "copied":          "  ✅ Copied to clipboard!",
-        "no_clipboard":    "  (no clipboard tool found — copy it manually)",
-        "custom_ask":      "\n  Enter username (blank = random): ",
-        "gen_wait":        "  ⏳ Generating new address…",
-        "gen_ok":          "  ✅ New address: {addr}",
-        "error":           "  ⚠️  Error: {err}",
-        "inbox_empty":     "  📭 Inbox is empty — send any email to this address, the receiver catches it instantly.",
-        "new_tag":         "●NEW",
-        "no_mails":        "  📭 No mails yet.",
-        "read_ask":        "  Which mail do you want to read? number: ",
-        "read_bad":        "  ⚠️  Invalid number.",
-        "read_wait":       "  ⏳ Opening mail…",
-        "otp_copied":      "     (OTP copied to clipboard)",
-        "del_ask":         "  Delete this mail? (y/N): ",
-        "deleted_msg":     "  🗑️  Deleted.",
-        "live_on":         "  📡 LIVE MODE ON — every new OTP appears here instantly.",
-        "live_hint":       "     Press Ctrl+C to return to the menu.\n",
-        "live_off":        "Live mode stopped — back to menu.",
-        "extended":        "  ⏱️  +10 minutes added!",
-        "del_confirm":     "  Really delete & reset? (y/N): ",
-        "exit_destroy":    "  👋 Destroying the old address before exit…",
-        "pause":           "  ⏎ Press Enter to return to the menu…",
-        # watcher / events
-        "ev_expired":      "⌛ expired → fresh address: {addr}",
-        "ev_mail":         "📩 {sender} — {subject}",
-        "ev_changed":      "🔄 Address changed → {addr}",
-        # cli
-        "cli_otp_timeout": "error: timeout — no OTP received",
-        "cli_inbox_empty": "(inbox empty)",
-        "cli_deleted":     "deleted",
-        "cli_err":         "error: {err}",
-        # argparse
-        "ap_desc":  "🥷 TempMail Ninja — 10 minute disposable email (interactive menu + agent CLI)",
-        "ap_new":   "generate a new address (optional custom USERNAME); stdout = address only",
-        "ap_status": "show address + time left + inbox count",
-        "ap_inbox": "list inbox messages",
-        "ap_otp":   "wait for the next OTP; stdout = code only",
-        "ap_watch": "live event stream (mail/expiry)",
-        "ap_delete": "destroy the account",
-        "ap_timeout": "seconds for --otp/--watch",
-        "ap_json":  "machine-readable JSON output",
-        # live watch
-        "live_inbox": "inbox",
-        "otp_box": "🔑 OTP:",
-    },
-    # ------------------------------------------------------- HINGLISH (हिंदी)
-    "hi": {
-        "boot_generating": "  ⏳ Ninja address ban raha hai…\n",
-        "boot_retry":      "  retry {n}/3… ({err})",
-        "boot_fail":       "  ❌ Mail service tak pahunch nahi pa rahe. Internet check karo.",
-        "boot_ready":      "  ✅ Address ready: {addr}",
-        "boot_live":       "  📡 Live receiver + ticking timer chalu.",
-        "generating":      "(ban raha hai…)",
-        "time_left":       "{t} baaki",
-        "inbox_line":      "{n} mail ({unread} naye)",
-        "last_otp":        "Last OTP",
-        "notice_default":  "receiver chalu — naya OTP yahan turant dikhega",
-        "menu_1": "📋 Address dikhao / copy karo",
-        "menu_2": "🔄 NAYA address banao (random)",
-        "menu_3": "✏️  Custom username address",
-        "menu_4": "📥 Inbox check karo — mail padho",
-        "menu_5": "📡 LIVE OTP watch mode (Ctrl+C se bahar)",
-        "menu_6": "⏱️  +10 minute extend karo",
-        "menu_7": "🗑️  Delete account & reset",
-        "menu_8": "🌐 भाषा — switch to English",
-        "menu_9": "❌ Exit",
-        "prompt": "  👉 Option select karo (1-9): ",
-        "invalid_choice": "  1-9 mein se chuno.",
-        "lang_switched": "✅ Language Hinglish ho gayi",
-        "copied":          "  ✅ Clipboard mein copy ho gaya!",
-        "no_clipboard":    "  (clipboard tool nahi mila — upar se manually copy kar lo)",
-        "custom_ask":      "\n  Username likho (blank = random): ",
-        "gen_wait":        "  ⏳ Naya address ban raha hai…",
-        "gen_ok":          "  ✅ Naya address: {addr}",
-        "error":           "  ⚠️  Error: {err}",
-        "inbox_empty":     "  📭 Inbox khaali hai — koi bhi mail bhejo, receiver turant pakad lega.",
-        "new_tag":         "●NAYA",
-        "no_mails":        "  📭 Koi mail nahi hai abhi.",
-        "read_ask":        "  Kaunsa mail padhna hai? number: ",
-        "read_bad":        "  ⚠️  Galat number.",
-        "read_wait":       "  ⏳ Mail khol raha hai…",
-        "otp_copied":      "     (OTP clipboard par copy ho gaya)",
-        "del_ask":         "  Is mail ko delete karna hai? (y/N): ",
-        "deleted_msg":     "  🗑️  Delete ho gaya.",
-        "live_on":         "  📡 LIVE MODE ON — har naya OTP turant yahan aayega.",
-        "live_hint":       "     Wapas menu ke liye Ctrl+C dabao.\n",
-        "live_off":        "Live mode band — menu par wapas.",
-        "extended":        "  ⏱️  +10 minutes add ho gaye!",
-        "del_confirm":     "  Pakka delete & reset? (y/N): ",
-        "exit_destroy":    "  👋 Old address destroy karke nikal rahe hain…",
-        "pause":           "  ⏎ Enter dabao — menu par wapas…",
-        "ev_expired":      "⌛ expire ho gaya → naya address: {addr}",
-        "ev_mail":         "📩 {sender} — {subject}",
-        "ev_changed":      "🔄 Address badla → {addr}",
-        "cli_otp_timeout": "error: timeout — koi OTP nahi aaya",
-        "cli_inbox_empty": "(inbox khaali)",
-        "cli_deleted":     "deleted",
-        "cli_err":         "error: {err}",
-        "ap_desc":  "🥷 TempMail Ninja — 10 minute wali disposable email (menu + agent CLI)",
-        "ap_new":   "naya address banao (optional custom USERNAME); stdout = sirf address",
-        "ap_status": "address + time left + inbox count dikhao",
-        "ap_inbox": "inbox ki list",
-        "ap_otp":   "next OTP ka wait karo; stdout = sirf code",
-        "ap_watch": "live event stream (mail/expiry)",
-        "ap_delete": "account destroy karo",
-        "ap_timeout": "--otp/--watch ke liye seconds",
-        "ap_json":  "machine-readable JSON output",
-        "live_inbox": "inbox",
-        "otp_box": "🔑 OTP:",
+
+def http(method, url, body=None, token=None, timeout=20):
+    headers = {"Accept": "application/json"}
+    data = None
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+        data = json.dumps(body).encode()
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as res:
+            raw = res.read().decode() or "{}"
+            return json.loads(raw) if raw.strip() else {}
+    except urllib.error.HTTPError as e:
+        detail = ""
+        try:
+            err = json.loads(e.read().decode() or "{}")
+            detail = err.get("detail") or ""
+        except Exception:
+            pass
+        raise ApiError(detail or f"HTTP {e.code}")
+    except Exception as e:
+        raise ApiError(str(e))
+
+
+class TempMail:
+    def __init__(self, session_file=None):
+        self.session_file = session_file or os.environ.get("TEMPMAIL_SESSION", DEFAULT_SESSION)
+        self.provider_i = 0
+        self.account_id = self.address = self.password = self.token = None
+        self.expires_at = 0.0
+        self.load_session()
+
+    @property
+    def base(self):
+        return PROVIDERS[min(self.provider_i, len(PROVIDERS) - 1)]
+
+    def api(self, method, path, body=None, auth=True):
+        token = self.token if auth else None
+        try:
+            return http(method, self.base + path, body=body, token=token)
+        except ApiError as e:
+            if "network" in str(e).lower() and self.provider_i + 1 < len(PROVIDERS):
+                self.provider_i += 1
+                return http(method, self.base + path, body=body, token=token)
+            raise
+
+    def load_session(self):
+        try:
+            with open(self.session_file) as f:
+                d = json.load(f)
+            if d.get("token"):
+                self.provider_i = d.get("provider_i", 0)
+                self.account_id = d.get("account_id")
+                self.address = d.get("address")
+                self.password = d.get("password")
+                self.token = d.get("token")
+                self.expires_at = d.get("expires_at", 0)
+                return True
+        except Exception:
+            pass
+        return False
+
+    def save_session(self):
+        try:
+            with open(self.session_file, "w") as f:
+                json.dump({
+                    "provider_i": self.provider_i,
+                    "account_id": self.account_id,
+                    "address": self.address,
+                    "password": self.password,
+                    "token": self.token,
+                    "expires_at": self.expires_at,
+                }, f)
+        except Exception:
+            pass
+
+    def create(self, custom_user=None):
+        doms = self.api("GET", "/domains?page=1", auth=False)
+        members = doms.get("hydra:member", []) if isinstance(doms, dict) else doms
+        active = [d["domain"] for d in members if d.get("isActive", True)]
+        if not active:
+            raise ApiError("no active domains")
+        domain = random.choice(active)
+        if custom_user:
+            user = re.sub(r"[^a-z0-9._-]", "", custom_user.lower())
+        else:
+            user = random.choice(WORDLIST) + random.choice(WORDLIST) + str(random.randint(1000, 9999))
+        address = f"{user}@{domain}"
+        password = "".join(random.choices(string.ascii_letters + string.digits, k=16))
+        acc = self.api("POST", "/accounts", {"address": address, "password": password}, auth=False)
+        tok = self.api("POST", "/token", {"address": address, "password": password}, auth=False)
+        self.account_id = acc["id"]
+        self.address = address
+        self.password = password
+        self.token = tok["token"]
+        self.expires_at = time.time() + LIFE_SEC
+        self.save_session()
+        return address
+
+    def delete(self):
+        if self.account_id and self.token:
+            try:
+                self.api("DELETE", "/accounts/" + self.account_id)
+            except Exception:
+                pass
+        try:
+            os.remove(self.session_file)
+        except OSError:
+            pass
+
+    def fetch_messages(self):
+        data = self.api("GET", "/messages?page=1")
+        return data.get("hydra:member", []) if isinstance(data, dict) else (data or [])
+
+    def fetch_message(self, mid):
+        return self.api("GET", "/messages/" + mid)
+
+
+def extract_otp(*texts):
+    hay = TAG_RE.sub(" ", " ".join(t or "" for t in texts))
+    m = OTP_RE.search(hay)
+    return m.group(1) if m else None
+
+
+def main():
+    ap = argparse.ArgumentParser(description="TempMail Ninja")
+    ap.add_argument("--new", nargs="?", const="", help="generate new address")
+    ap.add_argument("--status", action="store_true")
+    ap.add_argument("--inbox", action="store_true")
+    ap.add_argument("--otp", action="store_true")
+    ap.add_argument("--watch", action="store_true")
+    ap.add_argument("--delete", action="store_true")
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--timeout", type=int, default=120)
+    args = ap.parse_args()
+
+    tm = TempMail()
+
+    if args.new is not None:
+        addr = tm.create(args.new or None)
+        print(addr)
+        return 0
+
+    if args.delete:
+        tm.delete()
+        print("deleted")
+        return 0
+
+    if not tm.token:
+        addr = tm.create()
+        if args.status or args.inbox or args.otp or args.watch:
+            print(addr if not args.json else json.dumps({"address": addr}))
+
+    if args.status:
+        left = max(0, int(tm.expires_at - time.time()))
+        print(f"{tm.address} ({left}s left)")
+        return 0
+
+    if args.inbox:
+        msgs = tm.fetch_messages()
+        if args.json:
+            print(json.dumps(msgs))
+        else:
+            if not msgs:
+                print("(inbox empty)")
+            for m in msgs:
+                print(f"{m.get('id')} | {m.get('subject')} | {m.get('intro')}")
+        return 0
+
+    if args.otp:
+        deadline = time.time() + args.timeout
+        seen = {m.get("id") for m in tm.fetch_messages()}
+        while time.time() < deadline:
+            for m in tm.fetch_messages():
+                if m.get("id") not in seen:
+                    full = tm.fetch_message(m["id"])
+                    html = full.get("html")
+                    if isinstance(html, list):
+                        html = " ".join(html)
+                    code = extract_otp(full.get("subject"), full.get("text"), html)
+                    if code:
+                        print(code)
+                        return 0
+            time.sleep(POLL_SEC)
+        print("error: timeout — no OTP received", file=sys.stderr)
+        return 1
+
+    if args.watch:
+        seen = {m.get("id") for m in tm.fetch_messages()}
+        deadline = time.time() + args.timeout
+        while time.time() < deadline:
+            for m in tm.fetch_messages():
+                if m.get("id") not in seen:
+                    seen.add(m.get("id"))
+                    if args.json:
+                        print(json.dumps(m), flush=True)
+                    else:
+                        print(f"{m.get('from', {}).get('address', '')} — {m.get('subject', '')}", flush=True)
+            time.sleep(POLL_SEC)
+        return 0
+
+    print(f"Address: {tm.address}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main()) "🔑 OTP:",
     },
 }
 
