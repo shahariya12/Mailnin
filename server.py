@@ -1,4 +1,18 @@
 #!/usr/bin/env python3
+import socket
+
+# ==========================================================
+# Render Free Instance-এ IPv6 আউটবাউন্ড নেই।
+# তাই জোরপূর্বক IPv4 (AF_INET) ব্যবহার করানো হচ্ছে।
+# ==========================================================
+_original_getaddrinfo = socket.getaddrinfo
+
+def _ipv4_only_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
+    return _original_getaddrinfo(host, port, socket.AF_INET, type, proto, flags)
+
+socket.getaddrinfo = _ipv4_only_getaddrinfo
+# ==========================================================
+
 import http.server
 import socketserver
 import os
@@ -20,8 +34,10 @@ SESSION = os.path.join(BASE_DIR, ".tempmail_session.json")
 PROVIDERS = ["https://api.mail.tm", "https://api.mail.gw"]
 LIFE_SEC = 10 * 60  # 10 minutes
 LOCK = threading.Lock()
-WORDLIST = ["shadow", "stealth", "silent", "night", "swift", "ghost", "blade",
-            "frost", "storm", "dark", "neon", "crimson", "iron", "lunar", "alpha"]
+WORDLIST = [
+    "shadow", "stealth", "silent", "night", "swift", "ghost", "blade",
+    "frost", "storm", "dark", "neon", "crimson", "iron", "lunar", "alpha"
+]
 
 
 def api_request(method, url, body=None, token=None, timeout=20):
@@ -32,6 +48,7 @@ def api_request(method, url, body=None, token=None, timeout=20):
         data = json.dumps(body).encode()
     if token:
         headers["Authorization"] = "Bearer " + token
+
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -65,11 +82,13 @@ def save_session(data):
         json.dump(data, f)
 
 
-def get_with_failover(method, path, body=None, token=None):
+def request_with_failover(method, path, body=None, token=None, preferred_i=0):
     last_err = None
-    for base in PROVIDERS:
+    indices = [preferred_i] + [i for i in range(len(PROVIDERS)) if i != preferred_i]
+    for idx in indices:
         try:
-            return api_request(method, base + path, body=body, token=token)
+            res = api_request(method, PROVIDERS[idx] + path, body=body, token=token)
+            return res, idx
         except Exception as e:
             last_err = e
     raise last_err
@@ -77,7 +96,8 @@ def get_with_failover(method, path, body=None, token=None):
 
 def create_account(custom_user=None):
     with LOCK:
-        doms = get_with_failover("GET", "/domains?page=1")
+        # 1) Get active domains
+        doms, provider_i = request_with_failover("GET", "/domains?page=1")
         members = doms.get("hydra:member", []) if isinstance(doms, dict) else doms
         active = [d["domain"] for d in members if d.get("isActive", True)]
         if not active:
@@ -89,16 +109,24 @@ def create_account(custom_user=None):
             if not user:
                 raise RuntimeError("invalid username")
         else:
-            user = random.choice(WORDLIST) + random.choice(WORDLIST) + str(random.randint(1000, 9999))
+            user = (
+                random.choice(WORDLIST)
+                + random.choice(WORDLIST)
+                + str(random.randint(1000, 9999))
+            )
 
         address = f"{user}@{domain}"
-        password = "".join(random.choices(string.ascii_letters + string.digits, k=16))
+        password = "".join(string.ascii_letters + string.digits for _ in range(16))
 
-        acc = get_with_failover("POST", "/accounts", {"address": address, "password": password})
-        tok = get_with_failover("POST", "/token", {"address": address, "password": password})
+        acc, provider_i = request_with_failover(
+            "POST", "/accounts", {"address": address, "password": password}, preferred_i=provider_i
+        )
+        tok, provider_i = request_with_failover(
+            "POST", "/token", {"address": address, "password": password}, preferred_i=provider_i
+        )
 
         session = {
-            "provider_i": 0,
+            "provider_i": provider_i,
             "account_id": acc.get("id"),
             "address": address,
             "password": password,
@@ -114,7 +142,12 @@ def delete_account():
         s = read_session()
         if s and s.get("account_id") and s.get("token"):
             try:
-                get_with_failover("DELETE", "/accounts/" + s["account_id"], token=s["token"])
+                request_with_failover(
+                    "DELETE",
+                    "/accounts/" + s["account_id"],
+                    token=s["token"],
+                    preferred_i=int(s.get("provider_i", 0)),
+                )
             except Exception:
                 pass
         try:
@@ -127,8 +160,12 @@ def fetch_inbox():
     s = read_session()
     if not s or not s.get("token"):
         raise KeyError("no-address")
-    base = PROVIDERS[min(int(s.get("provider_i", 0)), len(PROVIDERS) - 1)]
-    data = api_request("GET", base + "/messages?page=1", token=s["token"])
+    data, provider_i = request_with_failover(
+        "GET", "/messages?page=1", token=s["token"], preferred_i=int(s.get("provider_i", 0))
+    )
+    if provider_i != s.get("provider_i"):
+        s["provider_i"] = provider_i
+        save_session(s)
     msgs = data.get("hydra:member", []) if isinstance(data, dict) else (data or [])
     return msgs
 
@@ -137,8 +174,16 @@ def fetch_message(mid):
     s = read_session()
     if not s or not s.get("token"):
         raise KeyError("no-address")
-    base = PROVIDERS[min(int(s.get("provider_i", 0)), len(PROVIDERS) - 1)]
-    return api_request("GET", base + "/messages/" + urllib.parse.quote(mid), token=s["token"])
+    msg, provider_i = request_with_failover(
+        "GET",
+        "/messages/" + urllib.parse.quote(mid),
+        token=s["token"],
+        preferred_i=int(s.get("provider_i", 0)),
+    )
+    if provider_i != s.get("provider_i"):
+        s["provider_i"] = provider_i
+        save_session(s)
+    return msg
 
 
 class Handler(http.server.SimpleHTTPRequestHandler):
@@ -176,11 +221,19 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             if p == "/new":
                 user = (q.get("user", [""])[0] or "").strip()
                 address, expires_at = create_account(user or None)
-                return self._json(200, {"success": True, "address": address, "expires_at": expires_at})
+                return self._json(200, {
+                    "success": True,
+                    "address": address,
+                    "expires_at": expires_at,
+                })
 
             if p == "/inbox":
                 msgs = fetch_inbox()
-                return self._json(200, {"success": True, "count": len(msgs), "messages": msgs})
+                return self._json(200, {
+                    "success": True,
+                    "count": len(msgs),
+                    "messages": msgs,
+                })
 
             if p == "/message":
                 mid = q.get("id", [""])[0]
